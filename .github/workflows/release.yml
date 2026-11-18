@@ -1,0 +1,186 @@
+# Builds, signs and publishes the app's release packages. The private source is checked out at the
+# given commit with a read-only deploy key; the log stays quiet (one ok/FAIL line per gate step).
+#   gh workflow run release.yml -f ref=<commit>                                  build only: the packages
+#                                                                                are a 1-day run artifact
+#   gh workflow run release.yml -f ref=<commit> -f publish=true -f run_id=<id>   publish that build, no rebuild
+# publish=true refuses unless run_id is a successful release.yml run of this repo for the same ref,
+# downloads its artifact, verifies SHA256SUMS and its signature against the pinned public key,
+# then publishes with the release notes passed through the public scan (a hit keeps the draft).
+# Only the Run workflow button starts it: no push, tag or pull_request trigger, so a fork can never
+# reach the secrets. The signing key (environment "release", default branch only) is read by the
+# build job alone; the publish job has no key.
+name: release
+run-name: release ${{ inputs.ref }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Source commit to release'
+        type: string
+        required: true
+      publish:
+        description: 'Publish the release of a finished build (needs run_id), instead of building'
+        type: boolean
+        default: false
+      run_id:
+        description: 'publish=true: the id of the successful release.yml run (publish=false) for this ref'
+        type: string
+        default: ''
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_NOLOGO: '1'
+  DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+
+jobs:
+  build:
+    if: ${{ !inputs.publish && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    runs-on: ubuntu-latest
+    environment: release
+    permissions: {}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ secrets.SOURCE_REPO }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          ref: ${{ inputs.ref }}
+          path: source
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+        with:
+          dotnet-version: 10.0.x
+      # NSIS builds the Windows setup.
+      - name: Build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq nsis > /dev/null
+      - name: Gate (quiet)
+        working-directory: source
+        run: ./check.sh --quiet
+        env:
+          NuGetPackageSourceCredentials_github: Username=${{ github.repository_owner }};Password=${{ secrets.PACKAGES_READ_TOKEN }}
+          DOTNET_CLI_HOME: ${{ runner.temp }}/dotnet-home
+          NUGET_PACKAGES: ${{ runner.temp }}/nuget-packages
+          NUGET_HTTP_CACHE_PATH: ${{ runner.temp }}/nuget-http
+          D3SK_TEST_VERBOSITY: normal
+      - name: Build the packages
+        working-directory: source
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          NuGetPackageSourceCredentials_github: Username=${{ github.repository_owner }};Password=${{ secrets.PACKAGES_READ_TOKEN }}
+          DOTNET_CLI_HOME: ${{ runner.temp }}/dotnet-home
+          NUGET_PACKAGES: ${{ runner.temp }}/nuget-packages
+          NUGET_HTTP_CACHE_PATH: ${{ runner.temp }}/nuget-http
+        run: |
+          [ -n "$RELEASE_SIGNING_KEY" ] || { echo "the release environment has no RELEASE_SIGNING_KEY secret" >&2; exit 1; }
+          export D3SKHAND_RELEASE_KEY_FILE="$RUNNER_TEMP/release-signing-key.pem"
+          (umask 077; printf '%s\n' "$RELEASE_SIGNING_KEY" > "$D3SKHAND_RELEASE_KEY_FILE")
+          trap 'rm -f "$D3SKHAND_RELEASE_KEY_FILE"' EXIT
+          # The build output stays out of the public log: one line, the rc kept.
+          out="$RUNNER_TEMP/release-build.log"
+          rc=0
+          ./release.sh --no-check > "$out" 2>&1 || rc=$?
+          if [ "$rc" = 0 ]; then echo "ok   release build"; else echo "FAIL release build (reproduce locally: ./release.sh)"; fi
+          rm -f "$out"
+          [ "$rc" = 0 ] || exit "$rc"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: packages
+          path: source/dist/
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    if: ${{ inputs.publish && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    timeout-minutes: 20
+    steps:
+      - name: Require a successful build of this ref
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ inputs.ref }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          [ -n "$RUN_ID" ] || { echo "publish=true needs run_id: a successful release.yml run (publish=false) for this ref" >&2; exit 1; }
+          case "$RUN_ID" in *[!0-9]*) echo "run_id must be a run number" >&2; exit 1 ;; esac
+          info="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}" --jq '[.conclusion, .path, .display_title] | join("|")')" \
+            || { echo "run_id ${RUN_ID} is not a run of this repository" >&2; exit 1; }
+          case "$info" in
+            "success|.github/workflows/release.yml"*"|release ${REF}") ;;
+            *) echo "run_id ${RUN_ID} is not a successful release.yml run for ref ${REF}" >&2; exit 1 ;;
+          esac
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: public
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ secrets.SOURCE_REPO }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          ref: ${{ inputs.ref }}
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+        with:
+          dotnet-version: 10.0.x
+      - name: Download the build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -n packages -D source/dist > /dev/null 2>&1 \
+            || { echo "artifact expired: dispatch publish=false again" >&2; exit 1; }
+      - name: Verify the checksums and their signature
+        working-directory: source
+        run: |
+          jq -r .signing.publicKeyPem release.json > "$RUNNER_TEMP/release-public-key.pem"
+          openssl dgst -sha256 -verify "$RUNNER_TEMP/release-public-key.pem" -signature dist/SHA256SUMS.sig dist/SHA256SUMS \
+            || { echo "SHA256SUMS.sig does not match the pinned public key" >&2; exit 1; }
+          (cd dist && sha256sum --quiet -c SHA256SUMS) || { echo "a file does not match SHA256SUMS" >&2; exit 1; }
+      - name: Terms of the public scan
+        env:
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+        run: |
+          (umask 077; printf '%s\n' "$SOURCE_REPO" > "$RUNNER_TEMP/public-scan-terms.txt")
+      - name: Publish the release
+        working-directory: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NuGetPackageSourceCredentials_github: Username=${{ github.repository_owner }};Password=${{ secrets.PACKAGES_READ_TOKEN }}
+          DOTNET_CLI_HOME: ${{ runner.temp }}/dotnet-home
+          NUGET_PACKAGES: ${{ runner.temp }}/nuget-packages
+        # The notes file path is appended to the notes check: a wrapper runs the public scan (generic
+        # rules plus the source repo name) with its output sent to a file (mode 600, removed after).
+        # The release tool captures the check's output and shows the wrapper's ok/FAIL line only with
+        # --verbose; on a hit it reports the refused notes check with its exit code and stops the
+        # publish, leaving the draft.
+        run: |
+          cat > "$RUNNER_TEMP/notes-scan.sh" <<'WRAP'
+          #!/bin/sh
+          umask 077
+          out="$RUNNER_TEMP/notes-scan.out"
+          rc=0
+          python3 "$GITHUB_WORKSPACE/public/.github/scan_release.py" --terms "$RUNNER_TEMP/public-scan-terms.txt" "$1" > "$out" 2>&1 || rc=$?
+          rm -f "$out"
+          if [ "$rc" = 0 ]; then echo "ok   notes scan"; else echo "FAIL notes scan (exit $rc; run the scan on the notes locally)"; fi
+          exit "$rc"
+          WRAP
+          chmod +x "$RUNNER_TEMP/notes-scan.sh"
+          packaging/github-release.sh --notes-check "sh $RUNNER_TEMP/notes-scan.sh"
