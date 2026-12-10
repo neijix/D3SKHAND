@@ -31,8 +31,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     continue-on-error: ${{ matrix.os != 'ubuntu-latest' }}
     permissions: {}
-    # A hung test must end the job.
-    timeout-minutes: 30
+    # A hung test must end the job (HangDump stops one stuck project after 5 min). Linux runs the gate in
+    # ~15 min; Windows and macOS runners are about twice as slow and need the hour.
+    timeout-minutes: ${{ matrix.os == 'ubuntu-latest' && 30 || 60 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

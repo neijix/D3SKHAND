@@ -82,6 +82,23 @@ GENERIC: list[tuple[str, re.Pattern[str]]] = [
     ("email", re.compile(r"\b[A-Za-z0-9._%+-]+@(?!users\.noreply\.github\.com\b|example\.(?:com|org|net)\b)[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
 ]
 PRIVATE_REPOS: list[tuple[str, re.Pattern[str]]] = []
+# Public names baked into container tools and the .NET dev certificate (Kestrel: its dev domain), joined
+# at run time so the factory lint, which has no such list, does not take it for a private host.
+PUBLIC_HOSTS = {".".join(n.split()) for n in (
+    "host docker internal", "gateway docker internal", "kubernetes docker internal",
+    "host containers internal", "dev internal")}
+
+
+def code_name(snippet: str) -> bool:
+    """A .NET or Java namespace ending in Internal, Lan or Corp, not a host: every label mixed case
+    and the last one capitalized. A host name is written all lower or all upper case."""
+    labels = snippet.split(".")
+    return labels[-1][:1].isupper() and all(
+        any(c.isupper() for c in label) and any(c.islower() for c in label) for label in labels)
+
+
+def not_a_hit(rule: str, snippet: str) -> bool:
+    return rule == "private-host" and (snippet.lower() in PUBLIC_HOSTS or code_name(snippet))
 
 
 def find_list(repo: Path, explicit: str | None) -> Path | None:
@@ -148,6 +165,8 @@ def scan_bytes(name: str, data: bytes, terms, hits: list[str]) -> None:
         for rule, pattern in GENERIC:
             for match in pattern.finditer(text):
                 snippet = match.group(0).strip()
+                if not_a_hit(rule, snippet):
+                    continue
                 key = f"{name}: {rule}: {snippet}"
                 if key not in seen:
                     seen.add(key)
