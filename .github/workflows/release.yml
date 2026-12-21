@@ -3,11 +3,15 @@
 #   gh workflow run release.yml -f ref=<commit>                                  build only: the packages
 #                                                                                are a 1-day run artifact
 #   gh workflow run release.yml -f ref=<commit> -f publish=true -f run_id=<id>   publish that build, no rebuild
+# The build's gate runs the tests of what changed since the last release whose build passed (CI runs
+# every test on each push); -f full_gate=true, or no such release, runs every test.
 # publish=true refuses unless run_id is a successful release.yml run of this repo for the same ref,
-# downloads its artifact, verifies SHA256SUMS and its signature against the pinned public key,
-# then publishes with the release notes passed through the public scan (a hit keeps the draft).
+# downloads its artifact, verifies SHA512SUMS and its ML-DSA-87 signature against the pinned public
+# key, then publishes with the release notes passed through the public scan (a hit keeps the draft).
+# bridge: while the source's release.json has legacySignature, the build also signs SHA256SUMS with
+# the old key (secret RELEASE_LEGACY_SIGNING_KEY) and the publish verifies that pair too.
 # Only the Run workflow button starts it: no push, tag or pull_request trigger, so a fork can never
-# reach the secrets. The signing key (environment "release", default branch only) is read by the
+# reach the secrets. The signing keys (environment "release", default branch only) are read by the
 # build job alone; the publish job has no key.
 name: release
 run-name: release ${{ inputs.ref }}
@@ -27,6 +31,10 @@ on:
         description: 'publish=true: the id of the successful release.yml run (publish=false) for this ref'
         type: string
         default: ''
+      full_gate:
+        description: 'Run every test, not only those of what changed since the last release'
+        type: boolean
+        default: false
 
 concurrency:
   group: release
@@ -42,7 +50,8 @@ jobs:
     if: ${{ !inputs.publish && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
     runs-on: ubuntu-latest
     environment: release
-    permissions: {}
+    permissions:
+      actions: read
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -51,6 +60,7 @@ jobs:
           ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
           ref: ${{ inputs.ref }}
           path: source
+          fetch-depth: 0
           persist-credentials: false
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
@@ -66,10 +76,29 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq nsis > /dev/null
+      # The newest successful release run whose commit this checkout has: its gate passed, so this
+      # gate runs the tests of what changed since then (tests/impact.txt). None, or full_gate: every test.
+      - name: Gate base
+        id: base
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FULL_GATE: ${{ inputs.full_gate }}
+        run: |
+          base=""
+          if [ "$FULL_GATE" != "true" ]; then
+            titles="$(gh run list -R "$GITHUB_REPOSITORY" --workflow release.yml --status success --limit 100 --json displayTitle --jq '.[].displayTitle' 2>/dev/null)" || titles=""
+            for sha in $(printf '%s\n' "$titles" | sed -n 's/^release \([0-9a-f]\{7,40\}\)$/\1/p'); do
+              if git -C source cat-file -e "$sha^{commit}" 2>/dev/null; then base="$sha"; break; fi
+            done
+          fi
+          if [ -n "$base" ]; then echo "gate: the tests of what changed since release $base"; else echo "gate: every test"; fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
       - name: Gate (quiet)
         working-directory: source
-        run: ./check.sh --quiet
+        run: |
+          if [ -n "$BASE" ]; then ./check.sh --quiet --base "$BASE"; else ./check.sh --quiet --all; fi
         env:
+          BASE: ${{ steps.base.outputs.base }}
           NuGetPackageSourceCredentials_github: Username=${{ github.repository_owner }};Password=${{ secrets.PACKAGES_READ_TOKEN }}
           DOTNET_CLI_HOME: ${{ runner.temp }}/dotnet-home
           NUGET_PACKAGES: ${{ runner.temp }}/nuget-packages
@@ -79,15 +108,28 @@ jobs:
         working-directory: source
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          RELEASE_LEGACY_SIGNING_KEY: ${{ secrets.RELEASE_LEGACY_SIGNING_KEY }}
           NuGetPackageSourceCredentials_github: Username=${{ github.repository_owner }};Password=${{ secrets.PACKAGES_READ_TOKEN }}
           DOTNET_CLI_HOME: ${{ runner.temp }}/dotnet-home
           NUGET_PACKAGES: ${{ runner.temp }}/nuget-packages
           NUGET_HTTP_CACHE_PATH: ${{ runner.temp }}/nuget-http
         run: |
           [ -n "$RELEASE_SIGNING_KEY" ] || { echo "the release environment has no RELEASE_SIGNING_KEY secret" >&2; exit 1; }
+          # bridge: a commit whose release.json has legacySignature also signs SHA256SUMS with the old key.
+          bridge=0
+          if grep -q '"legacySignature"' release.json; then
+            bridge=1
+            [ -n "$RELEASE_LEGACY_SIGNING_KEY" ] || { echo "this commit is a bridge release: set RELEASE_LEGACY_SIGNING_KEY in the release environment, or build it locally with ./release.sh" >&2; exit 1; }
+          fi
           export D3SKHAND_RELEASE_KEY_FILE="$RUNNER_TEMP/release-signing-key.pem"
+          legacy_key_file="$RUNNER_TEMP/release-legacy-signing-key.pem"
+          trap 'rm -f "$D3SKHAND_RELEASE_KEY_FILE" "$legacy_key_file"' EXIT
           (umask 077; printf '%s\n' "$RELEASE_SIGNING_KEY" > "$D3SKHAND_RELEASE_KEY_FILE")
-          trap 'rm -f "$D3SKHAND_RELEASE_KEY_FILE"' EXIT
+          if [ "$bridge" = 1 ]; then
+            # bridge: the old key, for the build alone.
+            (umask 077; printf '%s\n' "$RELEASE_LEGACY_SIGNING_KEY" > "$legacy_key_file")
+            export D3SKHAND_RELEASE_LEGACY_KEY_FILE="$legacy_key_file"
+          fi
           # The build output stays out of the public log: one line, the rc kept.
           out="$RUNNER_TEMP/release-build.log"
           rc=0
@@ -147,13 +189,30 @@ jobs:
         run: |
           gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -n packages -D source/dist > /dev/null 2>&1 \
             || { echo "artifact expired: dispatch publish=false again" >&2; exit 1; }
+      # The runner's OpenSSL cannot check an ML-DSA-87 signature: the tool pinned in the source's tool
+      # manifest does, restored from the package feed (the restore's output stays out of the public log; the
+      # verify prints one line: valid, or invalid with its reason).
       - name: Verify the checksums and their signature
         working-directory: source
+        env:
+          NuGetPackageSourceCredentials_github: Username=${{ github.repository_owner }};Password=${{ secrets.PACKAGES_READ_TOKEN }}
+          DOTNET_CLI_HOME: ${{ runner.temp }}/dotnet-home
+          NUGET_PACKAGES: ${{ runner.temp }}/nuget-packages
         run: |
+          dotnet tool restore --configfile dotnet/nuget.config > /dev/null 2>&1 \
+            || { echo "cannot restore the pinned tools (the package feed token?)" >&2; exit 1; }
           jq -r .signing.publicKeyPem release.json > "$RUNNER_TEMP/release-public-key.pem"
-          openssl dgst -sha256 -verify "$RUNNER_TEMP/release-public-key.pem" -signature dist/SHA256SUMS.sig dist/SHA256SUMS \
-            || { echo "SHA256SUMS.sig does not match the pinned public key" >&2; exit 1; }
-          (cd dist && sha256sum --quiet -c SHA256SUMS) || { echo "a file does not match SHA256SUMS" >&2; exit 1; }
+          dotnet tool run d3skcrypt -- verify --pub "$RUNNER_TEMP/release-public-key.pem" dist/SHA512SUMS --sig dist/SHA512SUMS.sig \
+            || { echo "SHA512SUMS.sig does not match the pinned public key" >&2; exit 1; }
+          (cd dist && sha512sum --quiet -c SHA512SUMS) || { echo "a file does not match SHA512SUMS" >&2; exit 1; }
+          # bridge: a release whose release.json has legacySignature also carries SHA256SUMS and its old signature.
+          if grep -q '"legacySignature"' release.json; then
+            jq -r .legacySignature.publicKeyPem release.json > "$RUNNER_TEMP/release-legacy-public-key.pem"
+            legacy_ok=1
+            openssl dgst -sha256 -verify "$RUNNER_TEMP/release-legacy-public-key.pem" -signature dist/SHA256SUMS.sig dist/SHA256SUMS || legacy_ok=0 # d3skcrypt: allow bridge: verifies the P-256 SHA256SUMS pair 0.7.x installs read
+            [ "$legacy_ok" = 1 ] || { echo "SHA256SUMS.sig does not match the pinned legacy public key" >&2; exit 1; }
+            (cd dist && sha256sum --quiet -c SHA256SUMS) || { echo "a file does not match SHA256SUMS" >&2; exit 1; }
+          fi
       - name: Terms of the public scan
         env:
           SOURCE_REPO: ${{ secrets.SOURCE_REPO }}

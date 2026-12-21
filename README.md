@@ -30,9 +30,10 @@ You also need a subscription to at least one of the supported AI coding tools.
 
 The Update button in the desk (also checked at start unless `D3SKHAND_NO_UPDATE_CHECK=1`) looks for
 a newer release here, downloads it and installs it in the folder the program already lives in,
-keeping your settings. No GitHub account or sign-in is needed. Every release carries `SHA256SUMS`
-and `SHA256SUMS.sig`; the app verifies that signature against the public key built into it before
-it installs anything.
+keeping your settings. No GitHub account or sign-in is needed. Every release carries `SHA512SUMS`
+and `SHA512SUMS.sig`, an ML-DSA-87 (FIPS 204) signature. The app verifies that signature against the
+public key built into it before it installs anything. During the transition, one release also
+carries the old `SHA256SUMS` and `SHA256SUMS.sig`, so that older installs can update.
 
 ## License and security
 
